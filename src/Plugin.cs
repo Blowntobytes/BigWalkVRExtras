@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
@@ -25,23 +26,26 @@ namespace System.Runtime.CompilerServices
 
 namespace BigWalkVRExtras
 {
+    // Built against Big Walk VR 1.2.7. The 1.2.x line of the VR mod ships its own GRAB MODE
+    // (hold/toggle) and right-stick-down crouch, so this plugin only adds what it lacks:
+    //   - AUTO SPRINT setting
+    //   - STICK CROUCH toggle mode (right stick down once = crouch, again = stand)
+    //   - right joystick click = sit / stand
     [BepInPlugin(Guid, Name, Version)]
     [BepInDependency("com.circuit.bigwalkvr", BepInDependency.DependencyFlags.HardDependency)]
     public sealed class ExtrasPlugin : BasePlugin
     {
         public const string Guid = "blowntobytes.bigwalkvr.extras";
         public const string Name = "Big Walk VR Extras";
-        public const string Version = "1.0.0";
+        public const string Version = "1.1.0";
 
         internal static ManualLogSource Logger;
         internal static ConfigEntry<bool> AutoSprint;
         internal static ConfigEntry<bool> StickClickSit;
         internal static ConfigEntry<bool> HoldToRecalibrate;
         internal static ConfigEntry<float> HoldSeconds;
-        internal static ConfigEntry<bool> GripToggle;
-        internal static ConfigEntry<int> VirtualCrouchMode; // 0 = off, 1 = hold, 2 = toggle
-        internal static ConfigEntry<float> VirtualCrouchThreshold;
-        internal static ConfigEntry<float> VirtualCrouchCameraDrop;
+        internal static ConfigEntry<bool> CrouchToggle;
+        internal static ConfigEntry<float> CrouchThreshold;
 
         private Harmony harmony;
 
@@ -57,37 +61,26 @@ namespace BigWalkVRExtras
                 "When true: short click = sit/stand, holding the right stick click recalibrates height (the original behaviour).");
             HoldSeconds = Config.Bind("BigWalkVRExtras", "HoldSeconds", 0.5f,
                 "How long the right stick must be held to recalibrate height (only if HoldRightStickToRecalibrate is true).");
+            CrouchToggle = Config.Bind("BigWalkVRExtras", "StickCrouchToggle", false,
+                "Right stick down crouch as a toggle: pull once to crouch, pull again (or jump) to stand. Off = the VR mod's own hold behaviour. Set in Settings > Big Walk VR > STICK CROUCH.");
+            CrouchThreshold = Config.Bind("BigWalkVRExtras", "StickCrouchThreshold", 0.7f,
+                "How far down the right joystick must be pulled (0..1) to count as a crouch pull in toggle mode.");
 
-            GripToggle = Config.Bind("BigWalkVRExtras", "GripToggle", false,
-                "Grip toggle: press grip once to grab and keep holding an item, press grip again to release it. Toggle in Settings > Big Walk VR > GRIP MODE.");
-
-            VirtualCrouchMode = Config.Bind("BigWalkVRExtras", "VirtualCrouchMode", 0,
-                "Virtual crouch with the right joystick pulled back (towards you). 0 = off, 1 = hold (crouch while pulled), 2 = toggle (pull once to crouch, pull again to stand). Set in Settings > Big Walk VR > VIRTUAL CROUCH.");
-            VirtualCrouchThreshold = Config.Bind("BigWalkVRExtras", "VirtualCrouchThreshold", 0.6f,
-                "How far back the right joystick must be pulled (0..1) to crouch.");
-
-            VirtualCrouchCameraDrop = Config.Bind("BigWalkVRExtras", "VirtualCrouchCameraDrop", 0.45f,
-                "How far (metres) the VR camera is lowered while virtually crouching. 0 disables the camera drop.");
-
-            // Fix the pause-menu control hint ("Reset height  RIGHT STICK").
+            // Pause-menu control hints.
             try
             {
                 var controls = VrSettingsMenu.PauseControls;
                 for (int i = 0; i < controls.Length; i++)
                 {
-                    if (controls[i].Item1 == "Reset height")
-                        controls[i] = (HoldToRecalibrate.Value ? "Sit / stand (hold: reset height)" : "Sit / stand", "RIGHT STICK");
-                    else if (controls[i].Item1 == "Grab" && GripToggle.Value)
-                        controls[i] = ("Grab / release (toggle)", "GRIP");
-                    else if (controls[i].Item1 == "Crouch / sit" && VirtualCrouchMode.Value != 0)
-                        controls[i] = ("Crouch / sit", "CROUCH IRL / R STICK BACK");
+                    if (controls[i].Item1 == "Reset height" && StickClickSit.Value)
+                        controls[i] = (HoldToRecalibrate.Value ? "Sit / stand (hold: reset height)" : "Sit / stand", controls[i].Item2);
                 }
             }
             catch (Exception e) { Logger.LogWarning("Could not update pause control hints: " + e.Message); }
 
             harmony = new Harmony(Guid);
             harmony.PatchAll(typeof(ExtrasPlugin).Assembly);
-            Logger.LogInfo($"{Name} {Version} loaded (AutoSprint={AutoSprint.Value}, StickClickSit={StickClickSit.Value}, GripToggle={GripToggle.Value}, VirtualCrouch={VirtualCrouchMode.Value}).");
+            Logger.LogInfo($"{Name} {Version} loaded (AutoSprint={AutoSprint.Value}, StickClickSit={StickClickSit.Value}, CrouchToggle={CrouchToggle.Value}).");
         }
 
         public override bool Unload()
@@ -98,7 +91,7 @@ namespace BigWalkVRExtras
     }
 
     // ------------------------------------------------------------------
-    //  Locomotion: right-stick-click sit + auto sprint
+    //  Locomotion: right-stick-click sit, auto sprint, stick-crouch toggle
     // ------------------------------------------------------------------
     [HarmonyPatch(typeof(VrLocomotion))]
     internal static class LocomotionPatches
@@ -113,138 +106,124 @@ namespace BigWalkVRExtras
         private static bool virtualSitConfirmed;
         private static float virtualSitTime;
 
+        // Stick-crouch toggle state.
+        private static bool lastStickDown;
+        private static bool toggleCrouch;
+        private static bool lastCrouchPressed;
+
+        private static bool errorLogged;
+
         [HarmonyPrefix]
         [HarmonyPatch(nameof(VrLocomotion.Update))]
         private static void UpdatePrefix(ref VrControllerState rightController, bool suppressMovement)
         {
-            if (!ExtrasPlugin.StickClickSit.Value) return;
-
-            bool pressed = rightController.StateIsValid && rightController.JoystickPressed;
-            float now = Time.unscaledTime;
-
-            if (pressed && !wasPressed)
+            try
             {
-                pressStart = now;
-                longFired = false;
-            }
+                if (!ExtrasPlugin.StickClickSit.Value) return;
 
-            bool passThrough = false;
-            if (ExtrasPlugin.HoldToRecalibrate.Value)
-            {
-                if (pressed && !longFired && now - pressStart >= ExtrasPlugin.HoldSeconds.Value)
+                bool pressed = rightController.StateIsValid && rightController.JoystickPressed;
+                float now = Time.unscaledTime;
+
+                if (pressed && !wasPressed)
                 {
-                    longFired = true;
-                    passThrough = true; // let the VR mod see one click -> recalibrate height
+                    pressStart = now;
+                    longFired = false;
                 }
-                else if (!pressed && wasPressed && !longFired && !suppressMovement)
+
+                bool passThrough = false;
+                if (ExtrasPlugin.HoldToRecalibrate.Value)
+                {
+                    if (pressed && !longFired && now - pressStart >= ExtrasPlugin.HoldSeconds.Value)
+                    {
+                        longFired = true;
+                        passThrough = true; // let the VR mod see one click -> recalibrate height
+                    }
+                    else if (!pressed && wasPressed && !longFired && !suppressMovement)
+                    {
+                        sitToggleRequested = true;
+                    }
+                }
+                else if (pressed && !wasPressed && !suppressMovement)
                 {
                     sitToggleRequested = true;
                 }
-            }
-            else if (pressed && !wasPressed && !suppressMovement)
-            {
-                sitToggleRequested = true;
-            }
 
-            wasPressed = pressed;
-            if (!passThrough) rightController.JoystickClickActive = 0; // swallow the click
+                wasPressed = pressed;
+                if (!passThrough) rightController.JoystickClickActive = 0; // swallow the click
+            }
+            catch (Exception e) { LogOnce("UpdatePrefix", e); }
         }
-
-        private static bool lastCrouchPressed;
-        private static bool lastStickBack;
-        private static bool toggleCrouch;
-        private static bool virtualCrouchActive;
-        private static float crouchCameraBlend; // 0 = standing, 1 = fully lowered
 
         [HarmonyPostfix]
         [HarmonyPatch(nameof(VrLocomotion.Update))]
         private static void UpdatePostfix(VrControllerState rightController, bool suppressMovement)
         {
-            var player = WorldManager.localPlayerCharacter;
-            if (player == null) { sitToggleRequested = false; return; }
-
-            var sitter = player.sitter;
-            bool sittingNow = sitter != null && sitter.isSittingCorrected;
-
-            if (suppressMovement)
+            try
             {
-                sitToggleRequested = false;
-                return;
-            }
+                var player = WorldManager.localPlayerCharacter;
+                if (player == null) { sitToggleRequested = false; return; }
 
-            // --- Sit / stand on right stick click ---
-            if (ExtrasPlugin.StickClickSit.Value)
-            {
-                if (sitToggleRequested)
+                var sitter = player.sitter;
+                bool sittingNow = sitter != null && sitter.isSittingCorrected;
+
+                if (suppressMovement)
                 {
                     sitToggleRequested = false;
-                    virtualSit = !sittingNow;
-                    virtualSitConfirmed = false;
-                    virtualSitTime = Time.unscaledTime;
-                    PulseRightHaptic();
+                    return;
                 }
 
-                if (virtualSit)
+                // --- Sit / stand on right stick click ---
+                if (ExtrasPlugin.StickClickSit.Value)
                 {
-                    if (sittingNow) virtualSitConfirmed = true;
-                    else if (virtualSitConfirmed || Time.unscaledTime - virtualSitTime > 2f)
-                        virtualSit = false; // stood up some other way (jump, etc.)
+                    if (sitToggleRequested)
+                    {
+                        sitToggleRequested = false;
+                        virtualSit = !sittingNow;
+                        virtualSitConfirmed = false;
+                        virtualSitTime = Time.unscaledTime;
+                        Haptics.PulseRight();
+                    }
+
+                    if (virtualSit)
+                    {
+                        if (sittingNow) virtualSitConfirmed = true;
+                        else if (virtualSitConfirmed || Time.unscaledTime - virtualSitTime > 2f)
+                            virtualSit = false; // stood up some other way (jump, etc.)
+                    }
+
+                    bool wantSit = VrLocomotion.physicalSitActive || virtualSit;
+                    VrLocomotion.sitInputPressed = wantSit != sittingNow;
                 }
 
-                bool wantSit = VrLocomotion.physicalSitActive || virtualSit;
-                VrLocomotion.sitInputPressed = wantSit != sittingNow;
-            }
-
-            // --- Virtual crouch: right stick pulled back ---
-            int crouchMode = ExtrasPlugin.VirtualCrouchMode.Value;
-            if (crouchMode != 0)
-            {
-                bool stickBack = rightController.StateIsValid
-                    && rightController.Joystick.y < -Mathf.Clamp(ExtrasPlugin.VirtualCrouchThreshold.Value, 0.2f, 0.95f);
-                bool virtualCrouch;
-                if (crouchMode == 2)
+                // --- Stick crouch toggle (the VR mod itself handles hold) ---
+                if (ExtrasPlugin.CrouchToggle.Value)
                 {
-                    if (stickBack && !lastStickBack) toggleCrouch = !toggleCrouch; // each pull flips it
+                    bool stickDown = rightController.StateIsValid
+                        && rightController.Joystick.y < -Mathf.Clamp(ExtrasPlugin.CrouchThreshold.Value, 0.2f, 0.95f);
+                    if (stickDown && !lastStickDown) toggleCrouch = !toggleCrouch; // each pull flips it
                     if (VrLocomotion.jumpPressedThisFrame) toggleCrouch = false;    // jumping stands you up
-                    virtualCrouch = toggleCrouch;
+                    if (sittingNow) toggleCrouch = false;                          // sitting wins over crouching
+                    lastStickDown = stickDown;
+
+                    bool crouch = VrLocomotion.physicalCrouchPressed || toggleCrouch;
+                    VrLocomotion.crouchPressedThisFrame = crouch && !lastCrouchPressed;
+                    VrLocomotion.crouchPressed = crouch;
+                    lastCrouchPressed = crouch;
                 }
                 else
                 {
                     toggleCrouch = false;
-                    virtualCrouch = stickBack;
+                    lastStickDown = false;
+                    lastCrouchPressed = VrLocomotion.crouchPressed;
                 }
-                lastStickBack = stickBack;
 
-                virtualCrouchActive = virtualCrouch;
-                bool crouch = VrLocomotion.crouchPressed || virtualCrouch;
-                VrLocomotion.crouchPressedThisFrame = crouch && !lastCrouchPressed;
-                VrLocomotion.crouchPressed = crouch;
-                lastCrouchPressed = crouch;
+                // --- Auto sprint ---
+                if (ExtrasPlugin.AutoSprint.Value && !sittingNow && VrLocomotion.joystickMoveInput.sqrMagnitude > 0f)
+                {
+                    VrLocomotion.sprintEnabled = true;
+                }
             }
-            else
-            {
-                toggleCrouch = false;
-                lastStickBack = false;
-                virtualCrouchActive = false;
-                lastCrouchPressed = VrLocomotion.crouchPressed;
-            }
-            // Smoothly lower / raise the camera for virtual crouch (real crouching lowers your head by itself).
-            crouchCameraBlend = Mathf.MoveTowards(crouchCameraBlend, virtualCrouchActive ? 1f : 0f, Time.unscaledDeltaTime / 0.2f);
-
-            // --- Auto sprint ---
-            if (ExtrasPlugin.AutoSprint.Value && !sittingNow && VrLocomotion.joystickMoveInput.sqrMagnitude > 0f)
-            {
-                VrLocomotion.sprintEnabled = true;
-            }
-        }
-
-        // The VR rig is placed at (camera - rotation * TrackingOrigin); raising the origin lowers the view.
-        [HarmonyPostfix]
-        [HarmonyPatch("get_TrackingOrigin")]
-        private static void TrackingOriginPostfix(ref Vector3 __result)
-        {
-            if (crouchCameraBlend > 0f)
-                __result.y += crouchCameraBlend * Mathf.Max(0f, ExtrasPlugin.VirtualCrouchCameraDrop.Value);
+            catch (Exception e) { LogOnce("UpdatePostfix", e); }
         }
 
         [HarmonyPostfix]
@@ -256,139 +235,68 @@ namespace BigWalkVRExtras
             sitToggleRequested = false;
             virtualSit = false;
             virtualSitConfirmed = false;
-            lastCrouchPressed = false;
-            lastStickBack = false;
+            lastStickDown = false;
             toggleCrouch = false;
-            virtualCrouchActive = false;
-            crouchCameraBlend = 0f;
+            lastCrouchPressed = false;
         }
 
-        private static void PulseRightHaptic()
+        private static void LogOnce(string where, Exception e)
         {
-            try { BigWalkVrRuntime.renderer?.openVr?.PulseRightHaptic(); }
-            catch { /* haptics are optional */ }
+            if (errorLogged) return;
+            errorLogged = true;
+            ExtrasPlugin.Logger.LogError($"{where} failed (feature disabled for this session, VR keeps running): {e}");
         }
     }
 
-    // ------------------------------------------------------------------
-    //  Grip toggle: press grip to grab, press grip again to release
-    // ------------------------------------------------------------------
-    [HarmonyPatch(typeof(VrGrabbing))]
-    internal static class GripTogglePatches
+    /// Haptics through reflection so a renamed field in a future VR mod update can never throw
+    /// inside the VR mod's render loop (that is what broke 1.0.0 on Big Walk VR 1.2.7).
+    internal static class Haptics
     {
-        private enum HandState { Idle, Held, Masked }
+        private static bool resolved;
+        private static FieldInfo rendererField;
+        private static FieldInfo clientField;
+        private static MethodInfo pulseMethod;
 
-        private sealed class Hand
+        internal static void PulseRight()
         {
-            public HandState State;
-            public bool Armed;        // physical grip has been released since the grab began
-            public bool SecondPress;  // grip squeezed again while armed; item drops when it is let go
-            public bool WasPressed;
-        }
-
-        private static readonly Hand left = new Hand();
-        private static readonly Hand right = new Hand();
-
-        [HarmonyPrefix]
-        [HarmonyPatch(nameof(VrGrabbing.Update))]
-        private static void UpdatePrefix(VrGrabbing __instance, ref VrControllerState leftController, ref VrControllerState rightController)
-        {
-            if (!ExtrasPlugin.GripToggle.Value)
+            try
             {
-                if (left.State != HandState.Idle || right.State != HandState.Idle) ResetState();
-                return;
-            }
-
-            Prop held = __instance.heldProp;
-            bool holding = held != null;
-            var holdingHand = __instance.holdingHand;
-
-            // Track which hand (if any) currently holds the prop according to the VR mod.
-            SyncHand(left, holding && holdingHand == TrackedControllerRole.LeftHand);
-            SyncHand(right, holding && holdingHand == TrackedControllerRole.RightHand);
-
-            Apply(left, ref leftController);
-            Apply(right, ref rightController);
-        }
-
-        private static void SyncHand(Hand hand, bool holdsProp)
-        {
-            if (holdsProp)
-            {
-                if (hand.State != HandState.Held)
+                if (!resolved)
                 {
-                    hand.State = HandState.Held;
-                    hand.Armed = false;
-                    hand.SecondPress = false;
+                    resolved = true;
+                    rendererField = AccessTools.Field(typeof(BigWalkVrRuntime), "renderer");
+                    var rendererType = rendererField?.FieldType;
+                    if (rendererType != null)
+                    {
+                        foreach (var f in AccessTools.GetDeclaredFields(rendererType))
+                        {
+                            var m = AccessTools.Method(f.FieldType, "PulseRightHaptic");
+                            if (m != null && m.GetParameters().Length == 0) { clientField = f; pulseMethod = m; break; }
+                        }
+                    }
+                    if (pulseMethod == null)
+                        ExtrasPlugin.Logger.LogInfo("Haptic client not found in this Big Walk VR version; sit toggle will be silent.");
                 }
+                if (pulseMethod == null) return;
+                var renderer = rendererField.GetValue(null);
+                var client = renderer == null ? null : clientField.GetValue(renderer);
+                if (client != null) pulseMethod.Invoke(client, null);
             }
-            else if (hand.State == HandState.Held)
-            {
-                // Prop left this hand by itself (thrown by the game, transferred, taken away):
-                // keep the grip masked until the player lets go so nothing is re-grabbed by accident.
-                hand.State = hand.WasPressed ? HandState.Masked : HandState.Idle;
-            }
-        }
-
-        private static void Apply(Hand hand, ref VrControllerState controller)
-        {
-            bool pressed = controller.StateIsValid && controller.GripPressed;
-            bool pressedThisFrame = pressed && !hand.WasPressed;
-            hand.WasPressed = pressed;
-
-            switch (hand.State)
-            {
-                case HandState.Held:
-                    if (!pressed && !hand.Armed) hand.Armed = true;       // first let-go after the grab
-                    if (pressed && hand.Armed) hand.SecondPress = true;   // second squeeze: release is pending
-                    if (!pressed && hand.SecondPress)
-                    {
-                        // Second squeeze has been let go: now let the VR mod see the release -> it drops / throws.
-                        controller.GripActive = 0;
-                        hand.State = HandState.Idle;
-                        hand.Armed = false;
-                        hand.SecondPress = false;
-                    }
-                    else
-                    {
-                        controller.GripActive = 1; // keep holding (also through the second squeeze)
-                    }
-                    break;
-
-                case HandState.Masked:
-                    controller.GripActive = 0;
-                    if (!pressed) hand.State = HandState.Idle;
-                    break;
-
-                default:
-                    break; // Idle: physical grip passes through, so grabbing works exactly as before
-            }
-        }
-
-        [HarmonyPostfix]
-        [HarmonyPatch(nameof(VrGrabbing.Reset))]
-        private static void ResetPostfix() => ResetState();
-
-        private static void ResetState()
-        {
-            left.State = HandState.Idle; left.Armed = false; left.SecondPress = false; left.WasPressed = false;
-            right.State = HandState.Idle; right.Armed = false; right.SecondPress = false; right.WasPressed = false;
+            catch { pulseMethod = null; }
         }
     }
 
     // ------------------------------------------------------------------
     //  Settings: extra rows in the Big Walk VR category
     // ------------------------------------------------------------------
-    /// One extra OFF/ON-style row in the Big Walk VR settings category.
     internal sealed class ExtraRow
     {
-        public int TypeId;            // SettingsType id (VR mod uses 101..108)
+        public int TypeId;            // SettingsType id (VR mod uses 101..109)
         public string Title;
-        public string Label0, Label1, Label2; // valueIndex 0 / 1 / (2 when Label2 is set)
-        public Func<int> Get;                 // selected index
+        public string Label0, Label1, Label2;
+        public Func<int> Get;         // selected index
         public Action<int> Set;
         public int Count => Label2 == null ? 2 : 3;
-
         public string RowName => "BigWalkVR " + Title;
     }
 
@@ -404,15 +312,9 @@ namespace BigWalkVRExtras
             },
             new ExtraRow
             {
-                TypeId = 122, Title = "GRIP MODE", Label0 = "HOLD", Label1 = "TOGGLE",
-                Get = () => ExtrasPlugin.GripToggle.Value ? 1 : 0,
-                Set = v => ExtrasPlugin.GripToggle.Value = v != 0,
-            },
-            new ExtraRow
-            {
-                TypeId = 123, Title = "VIRTUAL CROUCH", Label0 = "OFF", Label1 = "HOLD", Label2 = "TOGGLE",
-                Get = () => Mathf.Clamp(ExtrasPlugin.VirtualCrouchMode.Value, 0, 2),
-                Set = v => ExtrasPlugin.VirtualCrouchMode.Value = v,
+                TypeId = 123, Title = "STICK CROUCH", Label0 = "HOLD", Label1 = "TOGGLE",
+                Get = () => ExtrasPlugin.CrouchToggle.Value ? 1 : 0,
+                Set = v => ExtrasPlugin.CrouchToggle.Value = v != 0,
             },
         };
 
@@ -462,7 +364,7 @@ namespace BigWalkVRExtras
             return null;
         }
 
-        /// Creates our rows inside the VR category (cloned from the TURN MODE row).
+        /// Creates our rows inside the VR category (cloned from the VR mod's own rows).
         internal static int CreateAll(SettingsCatagory category)
         {
             SettingsRow binaryTemplate = null, ternaryTemplate = null;
@@ -522,7 +424,6 @@ namespace BigWalkVRExtras
             if (current != null)
                 foreach (var r in current) if (r != null && !IsOurs(r)) list.Add(r);
 
-            // Row spacing from the two last VR-mod rows; stack ours below them.
             if (list.Count >= 2)
             {
                 var last = list[list.Count - 1].transform;
@@ -568,7 +469,7 @@ namespace BigWalkVRExtras
                 if (n > 0)
                 {
                     ExtraRows.Link(category);
-                    ExtrasPlugin.Logger.LogInfo($"Added {n} extra row(s) (AUTO SPRINT, GRIP MODE, VIRTUAL CROUCH) to the Big Walk VR settings.");
+                    ExtrasPlugin.Logger.LogInfo($"Added {n} extra row(s) (AUTO SPRINT, STICK CROUCH) to the Big Walk VR settings.");
                 }
             }
             catch (Exception e)
@@ -584,8 +485,7 @@ namespace BigWalkVRExtras
         {
             try
             {
-                var set = rows;
-                if (set?.Category != null) ExtraRows.Link(set.Category);
+                if (rows?.Category != null) ExtraRows.Link(rows.Category);
             }
             catch (Exception e)
             {
@@ -594,7 +494,7 @@ namespace BigWalkVRExtras
         }
     }
 
-    // Handle our row in the game's SettingsRow callbacks (run before the VR mod's own prefixes).
+    // Handle our rows in the game's SettingsRow callbacks (run before the VR mod's own prefixes).
     [HarmonyPatch(typeof(SettingsRow))]
     [HarmonyPriority(Priority.High)]
     internal static class SettingsRowPatches
@@ -641,16 +541,10 @@ namespace BigWalkVRExtras
         }
 
         [HarmonyPrefix, HarmonyPatch(nameof(SettingsRow.ActionNavigate))]
-        private static bool ActionNavigate(SettingsRow __instance)
-        {
-            return !ExtraRows.IsOurs(__instance);
-        }
+        private static bool ActionNavigate(SettingsRow __instance) => !ExtraRows.IsOurs(__instance);
 
         [HarmonyPrefix, HarmonyPatch(nameof(SettingsRow.ActionSetFromSlider))]
-        private static bool ActionSetFromSlider(SettingsRow __instance)
-        {
-            return !ExtraRows.IsOurs(__instance);
-        }
+        private static bool ActionSetFromSlider(SettingsRow __instance) => !ExtraRows.IsOurs(__instance);
 
         [HarmonyPrefix, HarmonyPatch(nameof(SettingsRow.ActionBack))]
         private static bool ActionBack(SettingsRow __instance)
